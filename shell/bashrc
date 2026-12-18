@@ -45,30 +45,21 @@ tmux() {
     fi
 }
 
-# SSH agent
-load-ssh-agent() {
-    if $(ps aux | grep '/usr/bin/ssh-agent' > /dev/null); then
-        source ~/.ssh-agent.sh > /dev/null
-
-        if ! ssh-add -l > /dev/null 2>&1; then
-            ssh-agent -k > /dev/null
-            rm -f ~/.ssh-agent.sh
-        else
-            return
-        fi
-    fi
-
-    ssh-agent -s > ~/.ssh-agent.sh;
-    source ~/.ssh-agent.sh
-    ssh-add -t 10h ~/.ssh/prod_id_rsa
-    if [ $? -ne 0 ]; then ssh-agent -k; fi
+export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
+ssh-reagent() {
+    export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
+    ssh-add -l >/dev/null 2>&1
+    case $? in
+        0) return 0 ;;                                   # agent up, key loaded
+        2) rm -f "$SSH_AUTH_SOCK"                        # no agent: start one at the fixed path
+           eval "$(ssh-agent -s -a "$SSH_AUTH_SOCK")" >/dev/null ;;
+    esac
+    ssh-add -t 10h ~/.ssh/prod_id_rsa                    # exit 1 (expired) or new agent: just re-add
 }
 
 ssh() {
-    if ! ssh-add -l > /dev/null 2>&1; then
-        load-ssh-agent
-    fi
-    command ssh $@
+    ssh-reagent || return
+    command ssh "$@"
 }
 
 function pssh {
