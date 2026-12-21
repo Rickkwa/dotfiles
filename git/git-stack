@@ -1,0 +1,1433 @@
+#!/usr/bin/env bash
+# git-stack: manage stacked branches and cascade changes up the stack.
+#
+# Install: put this file on your PATH as "git-stack" and make it executable.
+# Then run "git stack help". Works with bash 3.2+ and git 2.30+.
+
+set -u
+
+VERSION="1.0.0"
+NL='
+'
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+info() { printf '%s\n' "$*"; }
+
+is_tty() { [ -t 0 ]; }
+
+# ask "<prompt>" <y|n>   -> 0 for yes. Non-interactive runs take the default.
+ask() {
+    local answer
+    if ! is_tty; then [ "$2" = y ]; return; fi
+    printf '%s ' "$1"
+    read -r answer || answer=""
+    [ -z "$answer" ] && answer=$2
+    case $answer in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# ---------------------------------------------------------------------------
+# Help text
+# ---------------------------------------------------------------------------
+
+help_main() {
+cat <<'EOF'
+usage: git stack [<command>] [<options>]
+
+Manage stacked branches: track which branch sits on which,
+and cascade changes up the stack.
+
+Commands:
+  (none)        Show the stack tree; marks the current branch
+  new           Create a branch on top of the current one
+  link          Record parent links between existing branches
+  unlink        Remove a branch's parent link
+  adopt         Infer links for all local branches
+  cascade       Rebase all descendants onto their updated parents
+  push          Push a branch and its descendants
+  sync          Re-parent branches whose parent was merged into the trunk
+  help          Show help for a command
+  install-man   Install the git-stack man page
+
+Run 'git stack help <command>' or 'git stack <command> --help' for details.
+
+The trunk is the remote's default branch (origin/HEAD); without one,
+'main', or 'master' if there is no 'main'. Override it with:
+  git config stack.trunk <branch>
+The trunk (and the remote's default branch) is pushed only with
+--include-trunk, and is never force-pushed.
+EOF
+}
+
+help_new() {
+cat <<'EOF'
+usage: git stack new <name>
+
+Create branch <name> on top of the current branch, switch to it, and
+record the current branch as its parent.
+
+Example:
+  git switch feat/auth
+  git stack new feat/login-ui
+EOF
+}
+
+help_link() {
+cat <<'EOF'
+usage: git stack link <child> <parent> [--base <sha>]
+   or: git stack link <top> <next> ... <bottom>
+
+Record that each branch sits on the one after it. The topmost branch
+comes first. A branch that exists only on the remote is checked out as
+a local tracking branch first (you stay on your current branch). If a branch's history no longer matches its parent's,
+the base commit is found automatically and shown for confirmation.
+
+Each link is checked before anything is saved:
+  - a reversed order is refused, with the corrected command
+  - links that would form a cycle are refused
+  - branches on the same commit need confirmation
+  - a skipped level (a branch in between) gets a warning
+
+Options:
+  -n, --dry-run   Show the resulting tree without saving
+
+Advanced:
+  --base <sha>    Commit the child originally branched from, when it
+                  can't be found automatically (two-branch form only)
+
+Examples:
+  git stack link feat/ui feat/auth
+  git stack link D C B A main
+EOF
+}
+
+help_unlink() {
+cat <<'EOF'
+usage: git stack unlink <branch>...
+
+Remove each branch's parent link. Branches stacked on it keep their
+own links.
+EOF
+}
+
+help_adopt() {
+cat <<'EOF'
+usage: git stack adopt [-n | --dry-run]
+
+Infer links for every local branch that isn't linked yet. Each branch's
+parent is the nearest local branch (or the trunk) it is built on.
+You confirm the result before it is saved, and can edit it first.
+
+Run this while the stack is in sync. If a parent was already rewritten,
+fix that edge with: git stack link <child> <parent> --base <old sha>
+
+Options:
+  -n, --dry-run   Show the inferred tree without saving
+EOF
+}
+
+help_cascade() {
+cat <<'EOF'
+usage: git stack cascade [<branch>] [--push [--include-trunk]] [--dry-run]
+                         [--strategy rebase|merge]
+   or: git stack cascade --continue | --abort
+
+Move every branch stacked above <branch> (default: the current branch)
+onto the updated version of its parent. Works after new commits,
+amends, interactive rebases, or a rebase onto a newer trunk.
+
+Each branch's own commits are replayed with
+  git rebase --onto <parent> <recorded base> <branch>
+so commits rewritten in the parent are never replayed twice.
+
+Before anything changes, each affected branch is backed up under
+refs/stack-backup/<timestamp>/. The 5 most recent backups are kept;
+older ones, and any older than one year, are pruned.
+
+Options:
+  --push                  Push the branch and its descendants afterwards
+  --include-trunk         With --push, also push the trunk (fast-forward only)
+  --dry-run               Show the plan without changing anything
+  --strategy rebase       Rebase each branch (default)
+  --strategy merge        Merge each parent into its child instead;
+                          nothing is rewritten, no force-push needed
+  --continue              Resume after resolving a conflict (git add first)
+  --abort                 Stop and restore every branch from the backup
+EOF
+}
+
+help_push() {
+cat <<'EOF'
+usage: git stack push [<branch>] [--dry-run] [--include-trunk]
+
+Push <branch> (default: the current branch) and every branch stacked
+above it, in one atomic push:
+
+  git push --atomic --force-with-lease=<branch>... --force-if-includes ...
+
+Branches already up to date on the remote are skipped; their
+descendants are still pushed. To push a whole stack, check out its
+bottom branch first. Run on the trunk to push every stack.
+
+The trunk and the remote's default branch are left out unless you pass
+--include-trunk, and are never force-pushed.
+
+Options:
+  --dry-run         List what would be pushed
+  --include-trunk   Also push the trunk if it's in the list. It can only
+                    fast-forward: if it can't, the whole push is rejected
+                    and nothing is updated
+EOF
+}
+
+help_sync() {
+cat <<'EOF'
+usage: git stack sync [--dry-run]
+   or: git stack sync --continue | --abort
+
+Find branches whose parent was merged into the trunk, move them onto
+the trunk, and cascade their descendants. Works with any merge method:
+
+  merge commit / fast-forward   parent's tip is in the trunk
+  rebase-merge                  every parent commit has an equal patch
+  squash-merge                  a trunk commit equals the parent's diff
+
+Afterwards it offers to delete the merged local branch (default No).
+Update the trunk first (git switch main && git pull).
+
+Options:
+  --dry-run       Show the plan without changing anything
+  --continue      Resume after resolving a conflict (git add first)
+  --abort         Stop and restore every branch from the backup
+EOF
+}
+
+help_help() {
+cat <<'EOF'
+usage: git stack help [<command>]
+
+Show help for git-stack or one of its commands. With no command, the
+help ends with a full workflow example.
+EOF
+}
+
+help_install_man() {
+cat <<'EOF'
+usage: git stack install-man
+
+Write the git-stack(1) man page to ~/.local/share/man/man1 (or
+$XDG_DATA_HOME/man/man1). After that, 'git stack --help' and
+'git help stack' work too.
+
+Why: git turns 'git stack --help' into 'git help stack', which looks
+for a man page. 'git stack help' and 'git stack -h' always work.
+EOF
+}
+
+help_workflow() {
+cat <<'EOF'
+EXAMPLE WORKFLOW
+
+  1. Build a stack from main
+
+     $ git switch main && git pull
+     $ git stack new feat/api          # stacked on main
+     ...edit, git commit...
+     $ git stack new feat/auth         # stacked on feat/api
+     ...edit, git commit...
+     $ git stack new feat/ui           # stacked on feat/auth
+     ...edit, git commit...
+
+     $ git stack
+     main
+     └─ feat/api
+        └─ feat/auth
+           └─ feat/ui          ← you are here
+
+  2. Push the stack for review
+
+     $ git switch feat/api             # bottom of the stack
+     $ git stack push                  # pushes feat/api, feat/auth, feat/ui
+
+  3. Fix something lower in the stack
+
+     $ git switch feat/api
+     ...edit...
+     $ git commit --amend              # or a new commit, or git rebase -i
+     $ git stack cascade --push
+     Cascading feat/api → 2 branches above it:
+       feat/auth   3 commits
+       feat/ui     2 commits
+     Proceed? [Y/n] y
+     ✓ feat/auth
+     ✓ feat/ui
+     Pushed feat/api, feat/auth, feat/ui
+
+  4. If the cascade stops on a conflict
+
+     ✗ feat/ui — conflict in src/login.ts
+     ...fix the file...
+     $ git add src/login.ts
+     $ git stack cascade --continue
+
+     To undo the whole cascade instead:
+     $ git stack cascade --abort
+
+  5. The bottom branch is merged while work continues above it
+
+     feat/api's pull request is merged into main. feat/auth and
+     feat/ui are still in review.
+
+     $ git switch main && git pull
+     $ git stack sync
+     feat/api was merged into main (squash-merge detected).
+     Moving feat/auth onto main: 3 commits
+     Proceed? [Y/n] y
+     ✓ feat/auth   now stacked on main
+     ✓ feat/ui
+     Delete local branch feat/api? [y/N] y
+
+     $ git switch feat/auth
+     $ git stack push                  # pushes feat/auth, feat/ui
+
+     $ git stack
+     main
+     └─ feat/auth
+        └─ feat/ui
+
+     Retarget feat/auth's pull request to main on your host if it
+     doesn't do so automatically, then keep working as before.
+
+  Existing branches can be linked once with 'git stack adopt', or
+  by hand: git stack link feat/ui feat/auth feat/api main
+EOF
+}
+
+COMMANDS="new link unlink adopt cascade push sync help install-man"
+
+show_help() {
+    case "${1:-}" in
+        "")          help_main ;;
+        new)         help_new ;;
+        link)        help_link ;;
+        unlink)      help_unlink ;;
+        adopt)       help_adopt ;;
+        cascade)     help_cascade ;;
+        push)        help_push ;;
+        sync)        help_sync ;;
+        help)        help_help ;;
+        install-man) help_install_man ;;
+        workflow)    help_workflow ;;
+        *) die "no help for '$1'. Commands: $COMMANDS" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Git helpers
+# ---------------------------------------------------------------------------
+
+check_git_version() {
+    local v
+    v=$(git version | sed -n 's/^git version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+    # shellcheck disable=SC2086
+    set -- $v 2 30
+    [ "${1:-0}" -gt "$3" ] || { [ "${1:-0}" -eq "$3" ] && [ "${2:-0}" -ge "$4" ]; } \
+        || die "git-stack needs git 2.30 or newer ($(git version))"
+}
+
+setup_repo() {
+    git rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository"
+    check_git_version
+    TRUNK=$(git config --get stack.trunk || true)
+    if [ -z "$TRUNK" ]; then
+        REMOTE_HEAD=$(remote_default_branch)
+        if [ -n "$REMOTE_HEAD" ]; then TRUNK=$REMOTE_HEAD
+        elif git show-ref -q --verify refs/heads/main; then TRUNK=main
+        elif git show-ref -q --verify refs/heads/master; then TRUNK=master
+        else TRUNK=main
+        fi
+    fi
+    REMOTE_HEAD=$(remote_default_branch)
+    STATE_FILE=$(git rev-parse --git-path stack-cascade-state)
+    UPDATE_REFS_FLAG=""
+    # Stop a user's rebase.updateRefs=true from moving other branches.
+    v=$(git version | sed -n 's/^git version \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+    # shellcheck disable=SC2086
+    set -- $v
+    if [ "${1:-0}" -gt 2 ] || { [ "${1:-0}" -eq 2 ] && [ "${2:-0}" -ge 38 ]; }; then
+        UPDATE_REFS_FLAG="--no-update-refs"
+    fi
+    PENDING=""
+    load_links
+}
+
+# The remote's default branch (from refs/remotes/<remote>/HEAD), if known.
+remote_default_branch() {
+    local r h
+    r=$(git config --get stack.remote || echo origin)
+    h=$(git symbolic-ref -q --short "refs/remotes/$r/HEAD" 2>/dev/null) || return 0
+    printf '%s' "${h#"$r"/}"
+}
+
+# Branches git-stack never pushes: the trunk and the remote's default branch.
+is_protected() { [ "$1" = "$TRUNK" ] || { [ -n "${REMOTE_HEAD:-}" ] && [ "$1" = "$REMOTE_HEAD" ]; }; }
+
+branch_exists() { git show-ref -q --verify "refs/heads/$1"; }
+rev()           { git rev-parse -q --verify "refs/heads/$1^{commit}"; }
+is_anc()        { git merge-base --is-ancestor "$1" "$2" 2>/dev/null; }
+current_branch(){ git symbolic-ref -q --short HEAD; }
+short()         { git rev-parse --short "$1"; }
+subject()       { git log -1 --format=%s "$1"; }
+count()         { git rev-list --count "$1..$2"; }
+plural()        { if [ "$1" = 1 ]; then printf '1 %s' "$2"; else printf '%s %ss' "$1" "$2"; fi; }
+
+local_branches() {
+    git for-each-ref --format='%(refname)' refs/heads | sed 's#^refs/heads/##'
+}
+
+rebase_in_progress() {
+    [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]
+}
+merge_in_progress() { git rev-parse -q --verify MERGE_HEAD >/dev/null; }
+unmerged_files() { git diff --name-only --diff-filter=U | tr '\n' ' ' | sed 's/ $//; s/ /, /g'; }
+
+require_clean() {
+    rebase_in_progress && die "a rebase is in progress. Finish or abort it first."
+    merge_in_progress && die "a merge is in progress. Finish or abort it first."
+    { git diff --quiet && git diff --cached --quiet; } \
+        || die "you have uncommitted changes. Commit or stash them first."
+}
+
+# ---------------------------------------------------------------------------
+# Stack metadata
+#   branch.<name>.stackParent  parent branch (or the trunk)
+#   branch.<name>.stackBase    parent's tip when this branch was last synced
+# PENDING holds unsaved links ("child parent base" lines) for previews.
+# ---------------------------------------------------------------------------
+
+load_links() {
+    LINKS=$(git config --get-regexp '^branch\..*\.stackparent$' 2>/dev/null \
+            | sed -e 's/^branch\.//' -e 's/\.stackparent / /')
+}
+
+all_links() {
+    { printf '%s\n' "$PENDING" | awk 'NF>=2 {print $1, $2}'
+      printf '%s\n' "$LINKS"   | awk 'NF>=2 {print $1, $2}'; } | awk '!seen[$1]++'
+}
+
+get_parent() {
+    all_links | awk -v b="$1" '$1==b {print $2; exit}'
+}
+
+get_base() { git config --get "branch.$1.stackBase" || true; }
+
+children_of() {
+    all_links | awk -v p="$1" '$2==p {print $1}' | sort
+}
+
+set_link() {
+    git config "branch.$1.stackParent" "$2"
+    git config "branch.$1.stackBase" "$3"
+}
+
+unset_link() {
+    git config --unset "branch.$1.stackParent" 2>/dev/null
+    git config --unset "branch.$1.stackBase" 2>/dev/null
+    return 0
+}
+
+# Descendants of $1 in parent-before-child order, as "child parent" lines.
+# Branches that no longer exist are skipped along with what sits on them.
+collect_desc() {
+    local k
+    for k in $(children_of "$1"); do
+        if ! branch_exists "$k"; then
+            warn "'$k' is linked onto '$1' but no longer exists; skipping it. (git stack unlink $k)"
+            continue
+        fi
+        printf '%s %s\n' "$k" "$1"
+        collect_desc "$k"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Tree display
+# ---------------------------------------------------------------------------
+
+label() {
+    local s=$1
+    branch_exists "$1" || s="$s (missing)"
+    [ "$1" = "${CUR:-}" ] && s="$s          ← you are here"
+    printf '%s' "$s"
+}
+
+print_children() {
+    local parent=$1 prefix=$2 kids k n i=0
+    [ ${#prefix} -gt 300 ] && return
+    kids=$(children_of "$parent")
+    [ -z "$kids" ] && return
+    n=$(printf '%s\n' "$kids" | wc -l | tr -d ' ')
+    for k in $kids; do
+        i=$((i + 1))
+        if [ "$i" -eq "$n" ]; then
+            printf '%s└─ %s\n' "$prefix" "$(label "$k")"
+            print_children "$k" "$prefix   "
+        else
+            printf '%s├─ %s\n' "$prefix" "$(label "$k")"
+            print_children "$k" "$prefix│  "
+        fi
+    done
+}
+
+print_tree() {
+    local r
+    CUR=$(current_branch || true)
+    label "$TRUNK"; echo
+    print_children "$TRUNK" ""
+    for r in $(all_links | awk '{print $2}' | sort -u); do
+        [ "$r" = "$TRUNK" ] && continue
+        [ -n "$(get_parent "$r")" ] && continue
+        echo
+        printf '%s  (not linked)\n' "$(label "$r")"
+        print_children "$r" ""
+    done
+}
+
+cmd_show() {
+    [ $# -gt 0 ] && die "unknown command '$1'. See 'git stack help'."
+    if [ -z "$LINKS" ]; then
+        info "No stacked branches yet."
+        info "Create one with 'git stack new <name>', or link existing branches with 'git stack adopt'."
+        return
+    fi
+    print_tree
+}
+
+# ---------------------------------------------------------------------------
+# Base discovery
+# ---------------------------------------------------------------------------
+
+# Find where $1 branched from $2 using $2's reflog and ask the user to
+# confirm it. Sets FOUND_BASE. Returns 1 if nothing usable was found.
+confirm_fork_point() {
+    local child=$1 parent=$2 fp
+    fp=$(git merge-base --fork-point "refs/heads/$parent" "refs/heads/$child" 2>/dev/null) || return 1
+    [ -n "$fp" ] || return 1
+    if ! is_tty; then
+        die "$child seems to have branched from $parent at $(short "$fp") \"$(subject "$fp")\", but confirming needs an interactive terminal. To use it: git stack link $child $parent --base $(short "$fp")"
+    fi
+    if ask "? $child's history no longer matches $parent's.
+  It seems to have branched from $parent at $(short "$fp") \"$(subject "$fp")\". Use that? [y/N]" n; then
+        FOUND_BASE=$fp
+        return 0
+    fi
+    return 1
+}
+
+# Resolve the base for cascading $1 (child) whose old parent is $2.
+resolve_base() {
+    local child=$1 parent=$2 b
+    b=$(get_base "$child")
+    if [ -n "$b" ] && git rev-parse -q --verify "$b^{commit}" >/dev/null && is_anc "$b" "refs/heads/$child"; then
+        RESOLVED_BASE=$b
+        return 0
+    fi
+    if [ "$parent" = "$TRUNK" ] && [ -z "$b" ]; then
+        RESOLVED_BASE=$(git merge-base "refs/heads/$parent" "refs/heads/$child") && return 0
+    fi
+    warn "$child's recorded base no longer matches its history."
+    if confirm_fork_point "$child" "$parent"; then
+        RESOLVED_BASE=$FOUND_BASE
+        return 0
+    fi
+    die "can't find where $child branched from $parent. Fix it with: git stack link $child $parent --base <sha>"
+}
+
+# ---------------------------------------------------------------------------
+# new
+# ---------------------------------------------------------------------------
+
+cmd_new() {
+    local name="" cur
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) help_new; exit 0 ;;
+            -*) die "unknown option '$1'. See 'git stack new --help'." ;;
+            *) [ -n "$name" ] && die "too many arguments. See 'git stack new --help'."; name=$1 ;;
+        esac
+        shift
+    done
+    [ -n "$name" ] || die "usage: git stack new <name>"
+    cur=$(current_branch) || die "HEAD is detached. Switch to a branch first."
+    branch_exists "$name" && die "branch '$name' already exists. To stack it, use: git stack link $name $cur"
+    git check-ref-format --branch "$name" >/dev/null 2>&1 || die "'$name' is not a valid branch name"
+    git switch -q -c "$name" || die "could not create '$name'"
+    set_link "$name" "$cur" "$(git rev-parse HEAD)"
+    info "Created $name on top of $cur."
+}
+
+# ---------------------------------------------------------------------------
+# link / unlink
+# ---------------------------------------------------------------------------
+
+# Validate one edge. Sets EDGE_BASE. Uses LINK_BASE_OPT and LINK_REVERSED.
+validate_edge() {
+    local child=$1 parent=$2 p path depth=0 ct pt m mt b
+    [ "$child" = "$parent" ] && die "can't link $child onto itself"
+    [ "$child" = "$TRUNK" ] && die "the trunk ($TRUNK) can't be stacked on another branch"
+
+    # Cycle check through existing and pending links.
+    p=$parent; path="$child → $parent"
+    while [ -n "$p" ] && [ $depth -lt 1000 ]; do
+        p=$(get_parent "$p")
+        [ -z "$p" ] && break
+        path="$path → $p"
+        [ "$p" = "$child" ] && die "✗ Linking $child onto $parent would create a cycle: $path"
+        depth=$((depth + 1))
+    done
+
+    ct=$(rev "$child"); pt=$(rev "$parent")
+
+    if [ -n "$LINK_BASE_OPT" ]; then
+        b=$(git rev-parse -q --verify "$LINK_BASE_OPT^{commit}") || die "--base: '$LINK_BASE_OPT' is not a commit"
+        is_anc "$b" "$ct" || die "--base: $LINK_BASE_OPT is not part of $child's history"
+        EDGE_BASE=$b
+        return
+    fi
+
+    if [ "$ct" = "$pt" ]; then
+        is_tty || die "$child and $parent point at the same commit, so the order can't be checked. Run this in a terminal to confirm."
+        ask "? $child and $parent point at the same commit, so the order can't be checked.
+  Link $child on top of $parent? [y/N]" n || die "not linked."
+        EDGE_BASE=$pt
+        return
+    fi
+
+    if is_anc "$pt" "$ct"; then
+        EDGE_BASE=$pt
+        for m in $(local_branches); do
+            [ "$m" = "$child" ] || [ "$m" = "$parent" ] && continue
+            mt=$(rev "$m")
+            [ "$mt" = "$pt" ] || [ "$mt" = "$ct" ] && continue
+            if is_anc "$pt" "$mt" && is_anc "$mt" "$ct"; then
+                warn "$m lies between $parent and $child; did you mean $child → $m → $parent?"
+            fi
+        done
+        return
+    fi
+
+    if [ "$parent" = "$TRUNK" ]; then
+        is_anc "$ct" "$pt" && die "$child has no commits that aren't already in $TRUNK."
+        EDGE_BASE=$(git merge-base "$pt" "$ct") || die "$child and $TRUNK share no history"
+        return
+    fi
+
+    if is_anc "$ct" "$pt"; then
+        die "✗ $child is not built on $parent ($parent is not an ancestor of $child).
+  Did you mean: git stack link $LINK_REVERSED"
+    fi
+
+    # Diverged: the parent was rewritten and the child not cascaded yet.
+    if confirm_fork_point "$child" "$parent"; then
+        EDGE_BASE=$FOUND_BASE
+        return
+    fi
+    die "can't tell where $child branched from $parent (their histories have diverged).
+  If you know the commit, run: git stack link $child $parent --base <sha>"
+}
+
+# If $1 isn't a local branch but exists on a remote, create a local
+# tracking branch for it (without switching to it). The remote in
+# stack.remote (default origin) is tried first, then the others; a branch
+# missing from the remote-tracking refs is fetched. Returns 1 if not found.
+ensure_local_branch() {
+    local b=$1 r found=""
+    branch_exists "$b" && return 0
+    for r in $( { git config --get stack.remote || echo origin; git remote; } | awk 'NF && !s[$0]++'); do
+        git remote get-url "$r" >/dev/null 2>&1 || continue
+        if ! git show-ref -q --verify "refs/remotes/$r/$b"; then
+            git fetch -q "$r" "refs/heads/$b:refs/remotes/$r/$b" >/dev/null 2>&1 || continue
+        fi
+        found=$r
+        break
+    done
+    [ -n "$found" ] || return 1
+    git branch -q --track "$b" "$found/$b" || return 1
+    LINK_CREATED="$LINK_CREATED $b"
+    info "Created local branch $b from $found/$b."
+}
+
+# Remove branches ensure_local_branch created, unless the link was saved.
+cleanup_created() {
+    local b
+    for b in $LINK_CREATED; do
+        git branch -q -D "$b" >/dev/null 2>&1 && info "Removed local branch $b again (nothing was linked)."
+    done
+}
+
+cmd_link() {
+    local dry=0 args="" a n i child parent line seen=""
+    LINK_BASE_OPT=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) help_link; exit 0 ;;
+            -n|--dry-run) dry=1 ;;
+            --base) [ $# -ge 2 ] || die "--base needs a commit"; LINK_BASE_OPT=$2; shift ;;
+            --base=*) LINK_BASE_OPT=${1#--base=} ;;
+            -*) die "unknown option '$1'. See 'git stack link --help'." ;;
+            *) args="$args $1" ;;
+        esac
+        shift
+    done
+    # shellcheck disable=SC2086
+    set -- $args
+    n=$#
+    [ "$n" -ge 2 ] || die "usage: git stack link <child> <parent>  or  git stack link <top> ... <bottom>"
+    [ -n "$LINK_BASE_OPT" ] && [ "$n" -ne 2 ] && die "--base works only with exactly two branches"
+
+    LINK_REVERSED=""
+    LINK_CREATED=""
+    trap cleanup_created EXIT
+    for a in "$@"; do
+        ensure_local_branch "$a" || die "no branch named '$a', locally or on a remote"
+        case " $seen " in *" $a "*) die "'$a' appears twice" ;; esac
+        seen="$seen $a"
+        LINK_REVERSED="$a $LINK_REVERSED"
+    done
+    LINK_REVERSED=${LINK_REVERSED% }
+
+    i=1
+    while [ $i -lt $n ]; do
+        eval "child=\${$i}"
+        eval "parent=\${$((i + 1))}"
+        validate_edge "$child" "$parent"
+        PENDING="$PENDING$child $parent $EDGE_BASE$NL"
+        i=$((i + 1))
+    done
+
+    if [ $dry -eq 1 ]; then
+        info "Resulting stack (not saved):"
+        print_tree
+        return          # the EXIT trap removes branches created for the preview
+    fi
+    while read -r child parent b <&3; do
+        [ -z "$child" ] && continue
+        set_link "$child" "$parent" "$b"
+        info "Linked $child onto $parent."
+    done 3<<EOF
+$PENDING
+EOF
+    LINK_CREATED=""; trap - EXIT
+    PENDING=""
+    load_links
+    echo
+    print_tree
+}
+
+cmd_unlink() {
+    local b kids
+    [ $# -gt 0 ] || die "usage: git stack unlink <branch>..."
+    for b in "$@"; do
+        case $b in -h|--help) help_unlink; exit 0 ;; -*) die "unknown option '$b'" ;; esac
+    done
+    for b in "$@"; do
+        if [ -z "$(get_parent "$b")" ]; then
+            warn "$b isn't linked"
+            continue
+        fi
+        unset_link "$b"
+        info "Unlinked $b."
+        kids=$(children_of "$b" | tr '\n' ' ' | sed 's/ $//')
+        [ -n "$kids" ] && info "  Still stacked on $b: $kids"
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# adopt
+# ---------------------------------------------------------------------------
+
+# Does $1's parent chain (existing + pending) reach $2?
+chain_reaches() {
+    local p=$1 depth=0
+    while [ $depth -lt 1000 ]; do
+        p=$(get_parent "$p")
+        [ -z "$p" ] && return 1
+        [ "$p" = "$2" ] && return 0
+        depth=$((depth + 1))
+    done
+    return 1
+}
+
+adopt_edit() {
+    local tmp editor child parent rest base newpending=""
+    tmp=$(mktemp "${TMPDIR:-/tmp}/git-stack-adopt.XXXXXX")
+    {
+        echo "# One link per line: <child> <parent>"
+        echo "# Delete a line to leave that branch unlinked. Lines starting with # are ignored."
+        printf '%s\n' "$PENDING" | awk 'NF>=2 {print $1, $2}'
+    } > "$tmp"
+    editor=$(git var GIT_EDITOR)
+    eval "$editor \"\$tmp\"" || { rm -f "$tmp"; die "editor failed"; }
+    while read -r child parent rest <&3; do
+        case $child in ''|'#'*) continue ;; esac
+        [ -n "$parent" ] || die "line '$child' needs a parent"
+        branch_exists "$child" || die "no branch named '$child'"
+        branch_exists "$parent" || die "no branch named '$parent'"
+        base=$(git merge-base "refs/heads/$parent" "refs/heads/$child") || die "$child and $parent share no history"
+        newpending="$newpending$child $parent $base$NL"
+    done 3< "$tmp"
+    rm -f "$tmp"
+    PENDING=$newpending
+    # Reject cycles introduced by the edit.
+    while read -r child parent rest <&3; do
+        [ -z "$child" ] && continue
+        chain_reaches "$child" "$child" && die "the edited links form a cycle through $child"
+    done 3<<EOF
+$PENDING
+EOF
+}
+
+cmd_adopt() {
+    local dry=0 b c best bestc bestbase cnt mb unlinked="" skipped="" ties="" answer
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) help_adopt; exit 0 ;;
+            -n|--dry-run) dry=1 ;;
+            *) die "unknown argument '$1'. See 'git stack adopt --help'." ;;
+        esac
+        shift
+    done
+    local branches
+    branches=$(local_branches | grep -vx "$TRUNK")
+
+    for b in $branches; do
+        [ -n "$(get_parent "$b")" ] && continue   # already linked
+        best=""; bestc=""; bestbase=""
+        if branch_exists "$TRUNK"; then
+            mb=$(git merge-base "refs/heads/$TRUNK" "refs/heads/$b" 2>/dev/null || true)
+            if [ -n "$mb" ]; then
+                cnt=$(count "$mb" "refs/heads/$b")
+                if [ "$cnt" -eq 0 ]; then
+                    skipped="$skipped $b"
+                    continue
+                fi
+                best=$TRUNK; bestc=$cnt; bestbase=$mb
+            fi
+        fi
+        for c in $branches; do
+            [ "$c" = "$b" ] && continue
+            is_anc "refs/heads/$c" "refs/heads/$b" || continue
+            if [ "$(rev "$c")" = "$(rev "$b")" ]; then
+                chain_reaches "$c" "$b" && continue
+                if is_tty && ask "? $b and $c point at the same commit. Is $b stacked on top of $c? [y/N]" n; then
+                    best=$c; bestc=0; bestbase=$(rev "$c")
+                    break
+                fi
+                if ! is_tty; then
+                    case " $ties " in *" $c/$b "*) ;; *) ties="$ties $b/$c" ;; esac
+                fi
+                continue
+            fi
+            cnt=$(count "refs/heads/$c" "refs/heads/$b")
+            if [ -z "$bestc" ] || [ "$cnt" -lt "$bestc" ]; then
+                best=$c; bestc=$cnt; bestbase=$(rev "$c")
+            fi
+        done
+        if [ -n "$best" ]; then
+            PENDING="$PENDING$b $best $bestbase$NL"
+        else
+            unlinked="$unlinked $b"
+        fi
+    done
+
+    if [ -z "$(printf '%s' "$PENDING" | tr -d '[:space:]')" ]; then
+        info "Nothing to adopt: every branch is already linked or has no stacked parent."
+        [ -n "$unlinked" ] && info "Unlinked (no stacked parent found):$unlinked"
+        return
+    fi
+
+    while :; do
+        info "Inferred stack:"
+        print_tree
+        echo
+        [ -n "$unlinked" ] && info "Unlinked (no stacked parent found):$unlinked"
+        [ -n "$skipped" ] && info "Skipped (no commits beyond $TRUNK):$skipped"
+        [ -n "$ties" ] && info "Same commit, so their order wasn't checked (run in a terminal to choose):$ties"
+        if [ $dry -eq 1 ]; then info "(dry run; nothing saved)"; return; fi
+        if ! is_tty; then answer=y
+        else
+            printf 'Save this? [Y/n/e(dit)] '
+            read -r answer || answer=n
+            [ -z "$answer" ] && answer=y
+        fi
+        case $answer in
+            y|Y|yes) break ;;
+            e|E|edit) adopt_edit; echo; continue ;;
+            *) info "Nothing saved."; return ;;
+        esac
+    done
+
+    local child parent base n=0
+    while read -r child parent base <&3; do
+        [ -z "$child" ] && continue
+        set_link "$child" "$parent" "$base"
+        n=$((n + 1))
+    done 3<<EOF
+$PENDING
+EOF
+    info "Saved $n links."
+}
+
+# ---------------------------------------------------------------------------
+# Backups
+# ---------------------------------------------------------------------------
+
+make_backup() {   # branches...
+    local ts b n=1 base
+    base=$(date -u +%Y-%m-%dT%H-%M-%S)
+    ts=$base
+    while git for-each-ref --format='%(refname)' "refs/stack-backup/$ts/" | grep -q .; do
+        n=$((n + 1)); ts="$base-$n"
+    done
+    for b in "$@"; do
+        branch_exists "$b" && git update-ref "refs/stack-backup/$ts/$b" "refs/heads/$b"
+    done
+    BACKUP="refs/stack-backup/$ts"
+    prune_backups
+}
+
+prune_backups() {
+    local stamps keep cutoff s
+    stamps=$(git for-each-ref --format='%(refname)' refs/stack-backup/ \
+             | sed 's#^refs/stack-backup/##; s#/.*##' | sort -u)
+    [ -z "$stamps" ] && return
+    keep=$(printf '%s\n' "$stamps" | tail -n 5)
+    cutoff=$(date -u -v-1y +%Y-%m-%dT%H-%M-%S 2>/dev/null || date -u -d '1 year ago' +%Y-%m-%dT%H-%M-%S 2>/dev/null || true)
+    for s in $stamps; do
+        if ! printf '%s\n' "$keep" | grep -qx "$s" || { [ -n "$cutoff" ] && [[ "$s" < "$cutoff" ]]; }; then
+            git for-each-ref --format='%(refname)' "refs/stack-backup/$s/" | while read -r r; do
+                git update-ref -d "$r"
+            done
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Cascade engine (shared by cascade and sync)
+#
+# State file: key=value lines, then one line per edge:
+#   edge <child> <new parent> <base> <orig tip> <orig parent> <orig base>
+# ---------------------------------------------------------------------------
+
+save_state() {
+    {
+        printf 'op=%s\norig=%s\nroot=%s\nstrategy=%s\npush=%s\nbackup=%s\nmerged=%s\nnext=%s\ninprogress=%s\n' \
+            "$S_OP" "$S_ORIG" "$S_ROOT" "$S_STRATEGY" "$S_PUSH" "$S_BACKUP" "$S_MERGED" "$S_NEXT" "$S_INPROGRESS"
+        printf '%s' "$S_EDGES"
+    } > "$STATE_FILE"
+}
+
+load_state() {
+    local line
+    [ -f "$STATE_FILE" ] || die "no cascade or sync is in progress."
+    S_EDGES=""; S_MERGED=""; S_BACKUP=""
+    while IFS= read -r line; do
+        case $line in
+            op=*) S_OP=${line#op=} ;;
+            orig=*) S_ORIG=${line#orig=} ;;
+            root=*) S_ROOT=${line#root=} ;;
+            strategy=*) S_STRATEGY=${line#strategy=} ;;
+            push=*) S_PUSH=${line#push=} ;;
+            backup=*) S_BACKUP=${line#backup=} ;;
+            merged=*) S_MERGED=${line#merged=} ;;
+            next=*) S_NEXT=${line#next=} ;;
+            inprogress=*) S_INPROGRESS=${line#inprogress=} ;;
+            edge\ *) S_EDGES="$S_EDGES$line$NL" ;;
+        esac
+    done < "$STATE_FILE"
+}
+
+conflict_msg() {
+    printf '✗ %s — conflict in %s\n' "$1" "$(unmerged_files)"
+    printf '  Fix it, `git add`, then: git stack %s --continue\n' "$S_OP"
+    printf '  Or roll everything back:  git stack %s --abort\n' "$S_OP"
+}
+
+# Move one branch. Returns 0 moved, 3 already up to date, 2 conflict, 1 other failure.
+do_edge() {
+    local child=$1 parent=$2 base=$3 out
+    if is_anc "refs/heads/$parent" "refs/heads/$child"; then
+        return 3
+    fi
+    if [ "$S_STRATEGY" = merge ]; then
+        out=$(git switch -q "$child" 2>&1 && git -c rerere.enabled=true -c rerere.autoUpdate=true \
+              merge -q --no-edit "$parent" 2>&1)
+        [ $? -eq 0 ] && return 0
+        merge_in_progress && return 2
+    else
+        # shellcheck disable=SC2086
+        out=$(git -c rerere.enabled=true -c rerere.autoUpdate=true rebase --quiet $UPDATE_REFS_FLAG \
+              --onto "refs/heads/$parent" "$base" "$child" 2>&1)
+        [ $? -eq 0 ] && return 0
+        rebase_in_progress && return 2
+    fi
+    EDGE_ERROR=$out
+    return 1
+}
+
+# Finish a rebase or merge the user resolved. Returns 1 if still stuck.
+finish_in_progress() {
+    local child=$1 out
+    if rebase_in_progress; then
+        if [ -n "$(unmerged_files)" ]; then
+            conflict_msg "$child"
+            return 1
+        fi
+        out=$(GIT_EDITOR=true git -c rerere.enabled=true -c rerere.autoUpdate=true rebase --continue 2>&1)
+        if [ $? -ne 0 ]; then
+            if rebase_in_progress && [ -n "$(unmerged_files)" ]; then
+                conflict_msg "$child"
+            else
+                printf '✗ %s — git rebase --continue failed:\n%s\n' "$child" "$out"
+                printf '  Fix it, then: git stack %s --continue (or --abort)\n' "$S_OP"
+            fi
+            return 1
+        fi
+    elif merge_in_progress; then
+        if [ -n "$(unmerged_files)" ]; then
+            conflict_msg "$child"
+            return 1
+        fi
+        git commit -q --no-edit || { printf '✗ %s — could not commit the merge\n' "$child"; return 1; }
+    fi
+    return 0
+}
+
+run_edges() {
+    local i=0 tag child np base otip opar obase rc resumed
+    while read -r tag child np base otip opar obase <&3; do
+        [ "$tag" = edge ] || continue
+        if [ "$i" -lt "$S_NEXT" ]; then i=$((i + 1)); continue; fi
+
+        resumed=0
+        if [ "$S_INPROGRESS" = 1 ]; then
+            finish_in_progress "$child" || exit 1
+            resumed=1
+            S_INPROGRESS=0
+            save_state
+        fi
+
+        do_edge "$child" "$np" "$base"; rc=$?
+        case $rc in
+            0) printf '✓ %s\n' "$child" ;;
+            3) if [ $resumed -eq 1 ]; then printf '✓ %s\n' "$child"
+               else printf '✓ %s (already up to date)\n' "$child"; fi ;;
+            2) S_NEXT=$i; S_INPROGRESS=1; save_state; conflict_msg "$child"; exit 1 ;;
+            *)
+                S_NEXT=$i
+                if rebase_in_progress || merge_in_progress; then S_INPROGRESS=1; else S_INPROGRESS=0; fi
+                save_state
+                printf '✗ %s — %s failed:\n%s\n' "$child" "$S_STRATEGY" "$EDGE_ERROR"
+                printf '  Fix it, then: git stack %s --continue (or --abort)\n' "$S_OP"
+                exit 1 ;;
+        esac
+        set_link "$child" "$np" "$(rev "$np")"
+        [ "$opar" != "$np" ] && printf '  %s now stacked on %s\n' "$child" "$np"
+        i=$((i + 1)); S_NEXT=$i
+        save_state
+    done 3<<EOF
+$S_EDGES
+EOF
+    finish_op
+}
+
+finish_op() {
+    local p cur moved=""
+    if [ -n "$S_ORIG" ] && branch_exists "$S_ORIG"; then
+        git switch -q "$S_ORIG" 2>/dev/null || true
+    fi
+    if [ "$S_OP" = sync ]; then
+        for p in $S_MERGED; do
+            unset_link "$p"
+            branch_exists "$p" || continue
+            if ask "Delete local branch $p? [y/N]" n; then
+                cur=$(current_branch || true)
+                [ "$cur" = "$p" ] && git switch -q "$TRUNK"
+                git branch -q -D "$p" && info "Deleted $p (backup: $S_BACKUP/$p)"
+            fi
+        done
+        moved=$(printf '%s' "$S_EDGES" | awk -v t="$TRUNK" '$1=="edge" && $3==t && $6!=t {print $2}' | tr '\n' ' ' | sed 's/ $//')
+        [ -n "$moved" ] && info "Retarget these pull requests to $TRUNK if your host doesn't do it automatically: $moved"
+    fi
+    rm -f "$STATE_FILE"
+    load_links
+    if [ "$S_PUSH" = 1 ] || [ "$S_PUSH" = 2 ]; then
+        do_push "$S_ROOT" 0 "$([ "$S_PUSH" = 2 ] && echo 1)"
+    fi
+}
+
+run_continue() {
+    load_state
+    run_edges
+}
+
+run_abort() {
+    local tag child np base otip opar obase cur
+    load_state
+    rebase_in_progress && git rebase --abort >/dev/null 2>&1
+    merge_in_progress && git merge --abort >/dev/null 2>&1
+    cur=$(current_branch || true)
+    while read -r tag child np base otip opar obase <&3; do
+        [ "$tag" = edge ] || continue
+        if [ "$child" = "$cur" ]; then
+            git reset -q --hard "$otip"
+        else
+            git update-ref "refs/heads/$child" "$otip"
+        fi
+        if [ "$opar" = "-" ]; then unset_link "$child"
+        else
+            git config "branch.$child.stackParent" "$opar"
+            if [ "$obase" = "-" ]; then git config --unset "branch.$child.stackBase" 2>/dev/null
+            else git config "branch.$child.stackBase" "$obase"; fi
+        fi
+    done 3<<EOF
+$S_EDGES
+EOF
+    if [ -n "$S_ORIG" ] && branch_exists "$S_ORIG"; then git switch -q "$S_ORIG" 2>/dev/null || true; fi
+    rm -f "$STATE_FILE"
+    info "$S_OP aborted; every branch is back where it was."
+}
+
+# Add an edge to S_EDGES. Args: child newparent base
+add_edge() {
+    local ob
+    ob=$(get_base "$1"); [ -z "$ob" ] && ob="-"
+    local op; op=$(get_parent "$1"); [ -z "$op" ] && op="-"
+    S_EDGES="${S_EDGES}edge $1 $2 $3 $(rev "$1") $op $ob$NL"
+}
+
+start_run() {   # extra branches to back up...
+    local branches
+    branches=$(printf '%s' "$S_EDGES" | awk '$1=="edge" {print $2}')
+    # shellcheck disable=SC2086
+    make_backup $branches "$@"
+    S_BACKUP=$BACKUP
+    S_NEXT=0; S_INPROGRESS=0
+    info "Backup saved: $S_BACKUP"
+    save_state
+    run_edges
+}
+
+# ---------------------------------------------------------------------------
+# cascade
+# ---------------------------------------------------------------------------
+
+cmd_cascade() {
+    local root="" dry=0 push=0 push_flag=0 incl=0 strategy=rebase mode="" child parent lines all_ok=1 n=0 width=0
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) help_cascade; exit 0 ;;
+            --continue) mode=continue ;;
+            --abort) mode=abort ;;
+            --dry-run|-n) dry=1 ;;
+            --push) push_flag=1 ;;
+            --include-trunk) incl=1 ;;
+            --strategy) [ $# -ge 2 ] || die "--strategy needs rebase or merge"; strategy=$2; shift ;;
+            --strategy=*) strategy=${1#--strategy=} ;;
+            -*) die "unknown option '$1'. See 'git stack cascade --help'." ;;
+            *) [ -n "$root" ] && die "too many arguments"; root=$1 ;;
+        esac
+        shift
+    done
+    case $strategy in rebase|merge) ;; *) die "--strategy must be rebase or merge" ;; esac
+    if [ $incl -eq 1 ]; then
+        [ $push_flag -eq 1 ] || die "--include-trunk only works with --push"
+        push=2
+    elif [ $push_flag -eq 1 ]; then push=1; fi
+
+    if [ "$mode" = continue ]; then run_continue; return; fi
+    if [ "$mode" = abort ]; then run_abort; return; fi
+    [ -f "$STATE_FILE" ] && die "a cascade or sync is already in progress. Use --continue or --abort."
+
+    [ -z "$root" ] && { root=$(current_branch) || die "HEAD is detached. Switch to a branch or name one."; }
+    branch_exists "$root" || die "no branch named '$root'"
+    require_clean
+
+    lines=$(collect_desc "$root")
+    if [ -z "$lines" ]; then
+        info "Nothing is stacked on $root."
+        [ $push -ge 1 ] && do_push "$root" 0 "$([ $push -eq 2 ] && echo 1)"
+        return
+    fi
+
+    S_OP=cascade; S_ORIG=$(current_branch || true); S_ROOT=$root
+    S_STRATEGY=$strategy; S_PUSH=$push; S_MERGED=""; S_EDGES=""
+    while read -r child parent <&4; do
+        [ -z "$child" ] && continue
+        resolve_base "$child" "$parent"
+        add_edge "$child" "$parent" "$RESOLVED_BASE"
+        is_anc "refs/heads/$parent" "refs/heads/$child" || all_ok=0
+        n=$((n + 1))
+        [ ${#child} -gt $width ] && width=${#child}
+    done 4<<EOF
+$lines
+EOF
+
+    if [ $all_ok -eq 1 ]; then
+        info "Everything above $root is already up to date."
+        [ $push -ge 1 ] && do_push "$root" "$dry" "$([ $push -eq 2 ] && echo 1)"
+        return
+    fi
+
+    if [ $n -eq 1 ]; then info "Cascading $root → 1 branch above it:"
+    else info "Cascading $root → $n branches above it:"; fi
+    printf '%s' "$S_EDGES" | while read -r tag child np base rest; do
+        [ "$tag" = edge ] || continue
+        printf '  %-*s   %s\n' "$width" "$child" "$(plural "$(count "$base" "refs/heads/$child")" commit)"
+    done
+    if [ $dry -eq 1 ]; then info "(dry run; nothing changed)"; return; fi
+    ask "Proceed? [Y/n]" y || { info "Nothing changed."; return; }
+    start_run
+}
+
+# ---------------------------------------------------------------------------
+# push
+# ---------------------------------------------------------------------------
+
+# Push $1 and its descendants. $2 = 1 for a dry run.
+# $3 = 1 to include the trunk / default branch (fast-forward only).
+do_push() {
+    local root=$1 dry=$2 incl=${3:-} b list remote rt lt remotes r torush skipped="" needu flags
+    list=$( { echo "$root"; collect_desc "$root" | awk '{print $1}'; } )
+    local plan="" protected=""
+    for b in $list; do
+        if is_protected "$b" && [ "$incl" != 1 ]; then protected="$protected $b"; continue; fi
+        remote=$(git config --get "branch.$b.remote" || git config --get stack.remote || echo origin)
+        rt=$(git rev-parse -q --verify "refs/remotes/$remote/$b" || true)
+        lt=$(rev "$b")
+        if [ "$rt" = "$lt" ]; then skipped="$skipped $b"; continue; fi
+        plan="$plan$remote $b$NL"
+    done
+    [ -n "$protected" ] && info "Not pushing$protected (the trunk is pushed only with --include-trunk)."
+    [ -n "$skipped" ] && info "Already up to date on the remote:$skipped"
+    if [ -z "$(printf '%s' "$plan" | tr -d '[:space:]')" ]; then
+        info "Nothing to push."
+        return 0
+    fi
+    remotes=$(printf '%s' "$plan" | awk 'NF {print $1}' | sort -u)
+    for r in $remotes; do
+        torush=$(printf '%s' "$plan" | awk -v r="$r" '$1==r {print $2}' | tr '\n' ' ' | sed 's/ $//')
+        # Stack branches get a lease each; the trunk gets none, so it can
+        # only fast-forward. One atomic push: all or nothing.
+        flags="--atomic --force-if-includes"
+        for b in $torush; do
+            is_protected "$b" || flags="$flags --force-with-lease=$b"
+        done
+        needu=0
+        for b in $torush; do
+            [ -z "$(git config --get "branch.$b.merge" || true)" ] && needu=1
+        done
+        [ $needu -eq 1 ] && flags="$flags -u"
+        if [ "$dry" = 1 ]; then
+            info "Would push to $r: $torush"
+            info "  git push $flags $r $torush"
+            continue
+        fi
+        # shellcheck disable=SC2086
+        if git push $flags "$r" $torush; then
+            info "Pushed $(printf '%s' "$torush" | sed 's/ $//; s/ /, /g')"
+        else
+            die "push to $r was rejected; nothing was updated there (the push is atomic)."
+        fi
+    done
+}
+
+cmd_push() {
+    local root="" dry=0 incl=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) help_push; exit 0 ;;
+            -n|--dry-run) dry=1 ;;
+            --include-trunk) incl=1 ;;
+            -*) die "unknown option '$1'. See 'git stack push --help'." ;;
+            *) [ -n "$root" ] && die "too many arguments"; root=$1 ;;
+        esac
+        shift
+    done
+    [ -z "$root" ] && { root=$(current_branch) || die "HEAD is detached. Switch to a branch or name one."; }
+    branch_exists "$root" || die "no branch named '$root'"
+    do_push "$root" "$dry" "$incl"
+}
+
+# ---------------------------------------------------------------------------
+# sync
+# ---------------------------------------------------------------------------
+
+# Was $1 merged into the trunk? Sets MERGE_KIND.
+is_merged() {
+    local p=$1 b mb own cherry target
+    b=$(get_base "$p")
+    if [ -z "$b" ] || ! is_anc "$b" "refs/heads/$p"; then
+        b=$(git merge-base "refs/heads/$TRUNK" "refs/heads/$p" 2>/dev/null) || return 1
+    fi
+    own=$(count "$b" "refs/heads/$p")
+    [ "$own" -eq 0 ] && return 1
+    if is_anc "refs/heads/$p" "refs/heads/$TRUNK"; then
+        MERGE_KIND="merge commit or fast-forward"; return 0
+    fi
+    cherry=$(git cherry "refs/heads/$TRUNK" "refs/heads/$p" "$b" 2>/dev/null)
+    if [ -n "$cherry" ] && ! printf '%s\n' "$cherry" | grep -q '^+'; then
+        MERGE_KIND="rebase-merge"; return 0
+    fi
+    mb=$(git merge-base "refs/heads/$TRUNK" "refs/heads/$p" 2>/dev/null) || return 1
+    target=$(git diff --no-color "$b" "refs/heads/$p" | git patch-id --stable | awk '{print $1}')
+    [ -z "$target" ] && return 1
+    if git log -p --no-color --no-merges --max-count=2000 "$mb..refs/heads/$TRUNK" \
+         | git patch-id --stable | awk '{print $1}' | grep -qx "$target"; then
+        MERGE_KIND="squash-merge"; return 0
+    fi
+    return 1
+}
+
+cmd_sync() {
+    local dry=0 mode="" queue p c up behind merged="" child parent lines width=0 kids
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -h|--help) help_sync; exit 0 ;;
+            --continue) mode=continue ;;
+            --abort) mode=abort ;;
+            -n|--dry-run) dry=1 ;;
+            *) die "unknown argument '$1'. See 'git stack sync --help'." ;;
+        esac
+        shift
+    done
+    if [ "$mode" = continue ]; then run_continue; return; fi
+    if [ "$mode" = abort ]; then run_abort; return; fi
+    [ -f "$STATE_FILE" ] && die "a cascade or sync is already in progress. Use --continue or --abort."
+    branch_exists "$TRUNK" || die "trunk branch '$TRUNK' doesn't exist (set it with git config stack.trunk <branch>)"
+    require_clean
+
+    up=$(git rev-parse -q --verify "refs/heads/$TRUNK@{upstream}" 2>/dev/null || true)
+    if [ -n "$up" ]; then
+        behind=$(count "refs/heads/$TRUNK" "$up")
+        [ "$behind" -gt 0 ] && warn "$TRUNK is $behind commits behind its upstream. Run 'git switch $TRUNK && git pull' first so sync sees recent merges."
+    fi
+
+    S_OP=sync; S_ORIG=$(current_branch || true); S_ROOT=$TRUNK
+    S_STRATEGY=rebase; S_PUSH=0; S_EDGES=""
+
+    # Walk up from the trunk: a merged branch's children may be merged too.
+    queue=$(children_of "$TRUNK")
+    local report=""
+    while [ -n "$queue" ]; do
+        p=$(printf '%s\n' "$queue" | head -n 1)
+        queue=$(printf '%s\n' "$queue" | sed '1d')
+        branch_exists "$p" || continue
+        if is_merged "$p"; then
+            merged="$merged $p"
+            report="$report$p was merged into $TRUNK ($MERGE_KIND detected).$NL"
+            kids=$(children_of "$p")
+            [ -n "$kids" ] && queue="$queue$NL$kids"
+        fi
+    done
+    merged=${merged# }
+    if [ -z "$merged" ]; then
+        info "Nothing stacked on $TRUNK has been merged. The stack is up to date."
+        return
+    fi
+    S_MERGED=$merged
+
+    # Move each surviving child of a merged branch onto the trunk, then its descendants.
+    for p in $merged; do
+        for c in $(children_of "$p"); do
+            case " $merged " in *" $c "*) continue ;; esac
+            branch_exists "$c" || continue
+            resolve_base "$c" "$p"
+            add_edge "$c" "$TRUNK" "$RESOLVED_BASE"
+            report="${report}Moving $c onto $TRUNK: $(plural "$(count "$RESOLVED_BASE" "refs/heads/$c")" commit)$NL"
+            lines=$(collect_desc "$c")
+            while read -r child parent <&4; do
+                [ -z "$child" ] && continue
+                resolve_base "$child" "$parent"
+                add_edge "$child" "$parent" "$RESOLVED_BASE"
+                report="${report}  then $child: $(plural "$(count "$RESOLVED_BASE" "refs/heads/$child")" commit)$NL"
+            done 4<<EOF
+$lines
+EOF
+        done
+    done
+
+    printf '%s' "$report"
+    if [ $dry -eq 1 ]; then info "(dry run; nothing changed)"; return; fi
+    ask "Proceed? [Y/n]" y || { info "Nothing changed."; return; }
+    # shellcheck disable=SC2086
+    start_run $merged
+}
+
+# ---------------------------------------------------------------------------
+# install-man
+# ---------------------------------------------------------------------------
+
+cmd_install_man() {
+    local dir file c
+    case "${1:-}" in -h|--help) help_install_man; exit 0 ;; "") ;; *) die "unknown argument '$1'" ;; esac
+    dir="${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"
+    mkdir -p "$dir" || die "can't create $dir"
+    file="$dir/git-stack.1"
+    {
+        printf '.TH GIT-STACK 1 "" "git-stack %s" "Git Manual"\n' "$VERSION"
+        printf '.SH NAME\ngit-stack \\- manage stacked branches and cascade changes up the stack\n'
+        printf '.SH DESCRIPTION\n.nf\n'
+        {
+            help_main
+            for c in new link unlink adopt cascade push sync install-man; do
+                echo; echo "------------------------------------------------------------------------"
+                echo "git stack $c"; echo
+                show_help "$c"
+            done
+            echo; help_workflow
+        } | sed -e 's/\\/\\e/g' -e 's/^/\\\&/'
+        printf '.fi\n'
+    } > "$file" || die "can't write $file"
+    info "Installed $file"
+    if command -v man >/dev/null 2>&1 && ! man -w git-stack >/dev/null 2>&1; then
+        info "man can't find it yet. Add this to your shell profile:"
+        info "  export MANPATH=\"${dir%/man1}:\$MANPATH\""
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+main() {
+    local cmd=${1:-}
+    [ $# -gt 0 ] && shift
+    case $cmd in
+        -h|--help) help_main; exit 0 ;;
+        help)
+            if [ $# -gt 0 ]; then show_help "$1"; else help_main; echo; help_workflow; fi
+            exit 0 ;;
+        --version|version) info "git-stack $VERSION"; exit 0 ;;
+        install-man) cmd_install_man "$@"; exit $? ;;
+    esac
+    setup_repo
+    case $cmd in
+        "")       cmd_show ;;
+        new)      cmd_new "$@" ;;
+        link)     cmd_link "$@" ;;
+        unlink)   cmd_unlink "$@" ;;
+        adopt)    cmd_adopt "$@" ;;
+        cascade)  cmd_cascade "$@" ;;
+        push)     cmd_push "$@" ;;
+        sync)     cmd_sync "$@" ;;
+        *) die "unknown command '$cmd'. See 'git stack help'." ;;
+    esac
+}
+
+main "$@"
