@@ -50,6 +50,7 @@ Commands:
   cascade       Rebase all descendants onto their updated parents
   push          Push a branch and its descendants
   sync          Re-parent branches whose parent was merged into the trunk
+  status        One-line summary of where the current branch sits
   help          Show help for a command
   install-man   Install the git-stack man page
 
@@ -206,6 +207,33 @@ Options:
 EOF
 }
 
+help_status() {
+cat <<'EOF'
+usage: git stack status
+
+Print a short summary of where the current branch sits in its stack,
+plus a warning when a cascade is needed or in progress. Prints nothing
+if the current branch isn't part of a stack.
+
+  Stack: main → feat/api → [feat/auth] → feat/remember, feat/ui
+
+To see it after every 'git status', add this to ~/.bashrc or ~/.zshrc
+(git can't extend its own status output, so a shell function wraps it):
+
+  git() {
+    command git "$@"; local rc=$?
+    if [ "$1" = status ] && [ $rc -eq 0 ] && [ -t 1 ]; then
+      case " $* " in *" --porcelain"*|*" -z "*) ;;
+        *) command git stack status 2>/dev/null ;; esac
+    fi
+    return $rc
+  }
+
+It only affects your interactive shell; scripts calling git are
+unaffected.
+EOF
+}
+
 help_help() {
 cat <<'EOF'
 usage: git stack help [<command>]
@@ -307,7 +335,7 @@ EXAMPLE WORKFLOW
 EOF
 }
 
-COMMANDS="new link unlink adopt cascade push sync help install-man"
+COMMANDS="new link unlink adopt cascade push sync status help install-man"
 
 show_help() {
     case "${1:-}" in
@@ -319,6 +347,7 @@ show_help() {
         cascade)     help_cascade ;;
         push)        help_push ;;
         sync)        help_sync ;;
+        status)      help_status ;;
         help)        help_help ;;
         install-man) help_install_man ;;
         workflow)    help_workflow ;;
@@ -1370,6 +1399,62 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+    local cur p path depth=0 kids line more=0 k stale=0 child parent
+    case "${1:-}" in -h|--help) help_status; exit 0 ;; "") ;; *) die "unknown argument '$1'" ;; esac
+
+    if [ -f "$STATE_FILE" ]; then
+        local op; op=$(sed -n 's/^op=//p' "$STATE_FILE")
+        info "⚠ git stack $op in progress. Resolve conflicts, git add, then: git stack $op --continue (or --abort)"
+        return 0
+    fi
+
+    cur=$(current_branch) || return 0
+    [ "$cur" = "$TRUNK" ] && return 0
+    p=$(get_parent "$cur")
+    kids=$(children_of "$cur")
+    [ -z "$p" ] && [ -z "$kids" ] && return 0
+
+    # Path from the bottom of the stack up to the current branch.
+    path="[$cur]"
+    p=$cur
+    while [ $depth -lt 100 ]; do
+        p=$(get_parent "$p")
+        [ -z "$p" ] && break
+        path="$p → $path"
+        depth=$((depth + 1))
+    done
+    line="Stack: $path"
+
+    # Branches directly above, and a count of any further up.
+    if [ -n "$kids" ]; then
+        line="$line → $(printf '%s\n' "$kids" | tr '\n' ' ' | sed 's/ $//; s/ /, /g')"
+        for k in $kids; do
+            more=$((more + $(collect_desc "$k" 2>/dev/null | grep -c .)))
+        done
+        [ $more -gt 0 ] && line="$line (+$more above)"
+    fi
+    info "$line"
+
+    # Out-of-date checks: this branch vs its parent, and branches above.
+    p=$(get_parent "$cur")
+    if [ -n "$p" ] && branch_exists "$p" && ! is_anc "refs/heads/$p" "refs/heads/$cur"; then
+        info "⚠ $cur is behind $p. Run: git stack cascade $p"
+    fi
+    while read -r child parent <&4; do
+        [ -z "$child" ] && continue
+        is_anc "refs/heads/$parent" "refs/heads/$child" || stale=$((stale + 1))
+    done 4<<EOF
+$(collect_desc "$cur" 2>/dev/null)
+EOF
+    [ $stale -gt 0 ] && info "⚠ Branches above are out of date. Run: git stack cascade"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # install-man
 # ---------------------------------------------------------------------------
 
@@ -1385,7 +1470,7 @@ cmd_install_man() {
         printf '.SH DESCRIPTION\n.nf\n'
         {
             help_main
-            for c in new link unlink adopt cascade push sync install-man; do
+            for c in new link unlink adopt cascade push sync status install-man; do
                 echo; echo "------------------------------------------------------------------------"
                 echo "git stack $c"; echo
                 show_help "$c"
@@ -1426,6 +1511,7 @@ main() {
         cascade)  cmd_cascade "$@" ;;
         push)     cmd_push "$@" ;;
         sync)     cmd_sync "$@" ;;
+        status)   cmd_status "$@" ;;
         *) die "unknown command '$cmd'. See 'git stack help'." ;;
     esac
 }
